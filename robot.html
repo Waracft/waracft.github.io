@@ -1,0 +1,483 @@
+robot_gui/
+├── Cargo.toml
+└── src/
+    ├── main.rs          # 入口文件（初始化应用、启动WebSocket线程）
+    ├── data.rs          # 数据结构定义（Robot、Package、ServerMessage等）
+    ├── websocket.rs     # WebSocket客户端逻辑（连接、重连、消息接收）
+    └── gui.rs           # GUI渲染逻辑（网格、实时绘制、优化策略）
+
+[package]
+name = "robot_gui"
+version = "0.1.0"
+edition = "2021"
+description = "Real-time Robot/Package GUI Client with egui/eframe + WebSocket"
+
+[dependencies]
+eframe = { version = "0.22", features = ["default_fonts", "glow"] }
+egui = "0.22"
+tokio = { version = "1.35", features = ["full"] }
+tokio-tungstenite = { version = "0.21", features = ["tokio-runtime", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+log = "0.4"
+env_logger = "0.10"
+arc-swap = "1.1"  # 线程安全的状态访问
+
+use serde::{Deserialize, Serialize};
+
+/// 机器人状态枚举
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum RobotStatus {
+    Idle,    // 空闲
+    Moving,  // 移动中
+    Loading, // 装载包裹
+    Unloading,// 卸载包裹
+}
+
+/// 机器人数据结构
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Robot {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub status: RobotStatus,
+}
+
+/// 包裹数据结构
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Package {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub is_delivered: bool,
+}
+
+/// 服务器消息枚举（与服务器约定的JSON格式）
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", content = "data")] // JSON格式：{"type":"GridSize", "data":[20,20]}
+pub enum ServerMessage {
+    GridSize((u32, u32)),
+    RobotUpdate(Robot),
+    PackageUpdate(Package),
+}
+
+/// 客户端状态（用于UI显示）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConnectionStatus {
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+use crate::data::{ConnectionStatus, ServerMessage};
+use log::{error, info, warn};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+use url::Url;
+
+/// 启动WebSocket客户端（在独立Tokio线程中运行）
+/// tx: 消息发送通道（WebSocket -> UI）
+/// server_url: 服务器WebSocket地址（如 "ws://localhost:8080/ws"）
+pub async fn spawn_websocket_client(tx: UnboundedSender<(ServerMessage, ConnectionStatus)>) {
+    let server_url = "ws://localhost:8080/ws".to_string();
+    loop {
+        // 发送"连接中"状态到UI
+        let _ = tx.send((ServerMessage::GridSize((0, 0)), ConnectionStatus::Connecting));
+        info!("正在连接WebSocket服务器: {}", server_url);
+
+        // 尝试连接服务器
+        match connect_async(Url::parse(&server_url).expect("无效的WebSocket URL")) {
+            Ok((ws_stream, response)) => {
+                info!("WebSocket连接成功！响应: {:?}", response.status());
+                let _ = tx.send((ServerMessage::GridSize((0, 0)), ConnectionStatus::Connected));
+
+                let (write, read) = ws_stream.split();
+                // 忽略写入逻辑（本示例仅接收服务器消息），如需发送可扩展write端
+                drop(write);
+
+                // 循环接收服务器消息
+                if let Err(e) = read.for_each(|msg| async {
+                    match msg {
+                        Ok(Message::Text(text)) => {
+                            // 解析JSON消息
+                            match serde_json::from_str::<ServerMessage>(&text) {
+                                Ok(server_msg) => {
+                                    info!("收到服务器消息: {:?}", server_msg);
+                                    let _ = tx.send((server_msg, ConnectionStatus::Connected));
+                                }
+                                Err(e) => {
+                                    warn!("消息解析失败: {}，原始消息: {}", e, text);
+                                }
+                            }
+                        }
+                        Ok(Message::Binary(_)) => warn!("不支持二进制消息"),
+                        Ok(Message::Close(_)) => info!("服务器关闭连接"),
+                        Err(e) => {
+                            error!("消息接收失败: {}", e);
+                        }
+                        _ => (),
+                    }
+                }).await {
+                    error!("WebSocket连接异常: {}", e);
+                }
+            }
+            Err(e) => {
+                error!("WebSocket连接失败: {}", e);
+            }
+        }
+
+        // 发送"断开连接"状态到UI
+        let _ = tx.send((ServerMessage::GridSize((0, 0)), ConnectionStatus::Disconnected));
+        info!("5秒后尝试重连...");
+        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+    }
+}
+
+use crate::data::{ConnectionStatus, Package, Robot, RobotStatus, ServerMessage};
+use egui::{
+    Align2, Color32, Context, Frame, Painter, Rect, Response, Sense, Stroke, TextStyle, Vec2,
+};
+use eframe::egui;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+/// GUI应用状态
+#[derive(Default)]
+pub struct RobotGuiApp {
+    // 网格配置
+    grid_size: (u32, u32),  // 逻辑网格大小 (宽, 高)
+    cell_size: f32,         // 每个单元格的屏幕像素大小
+    grid_painted: bool,     // 网格是否已绘制（缓存标记）
+
+    // 核心数据（实时更新）
+    robots: HashMap<u32, Robot>,
+    packages: HashMap<u32, Package>,
+
+    // 历史数据（用于部分重绘）
+    prev_robots: HashMap<u32, Robot>,
+    prev_packages: HashMap<u32, Package>,
+
+    // WebSocket状态
+    conn_status: ConnectionStatus,
+    status_msg: String,
+
+    // 消息通道（WebSocket -> UI）
+    rx: Option<Arc<tokio::sync::Mutex<UnboundedReceiver<(ServerMessage, ConnectionStatus)>>>>,
+}
+
+impl RobotGuiApp {
+    pub fn new(
+        rx: UnboundedReceiver<(ServerMessage, ConnectionStatus)>,
+    ) -> Self {
+        Self {
+            grid_size: (20, 20),  // 默认网格大小
+            cell_size: 30.0,      // 默认单元格大小
+            rx: Some(Arc::new(tokio::sync::Mutex::new(rx))),
+            ..Default::default()
+        }
+    }
+
+    /// 从通道接收WebSocket消息并更新状态
+    async fn process_messages(&mut self) {
+        let Some(rx) = &self.rx else { return; };
+        let mut rx = rx.lock().await;
+
+        // 轮询所有待处理消息
+        while let Ok((msg, status)) = rx.try_recv() {
+            self.conn_status = status;
+            self.update_status_msg();
+
+            // 处理服务器消息
+            match msg {
+                ServerMessage::GridSize((w, h)) => {
+                    if (w, h) != (0, 0) {  // 忽略连接状态变更时的占位消息
+                        self.grid_size = (w, h);
+                        self.grid_painted = false;  // 网格大小变化，需要重新绘制
+                    }
+                }
+                ServerMessage::RobotUpdate(robot) => {
+                    // 保存旧状态（用于部分重绘）
+                    if let Some(old_robot) = self.robots.get(&robot.id) {
+                        self.prev_robots.insert(robot.id, old_robot.clone());
+                    }
+                    // 更新新状态
+                    self.robots.insert(robot.id, robot);
+                }
+                ServerMessage::PackageUpdate(pkg) => {
+                    // 保存旧状态（用于部分重绘）
+                    if let Some(old_pkg) = self.packages.get(&pkg.id) {
+                        self.prev_packages.insert(pkg.id, old_pkg.clone());
+                    }
+                    // 更新新状态
+                    self.packages.insert(pkg.id, pkg);
+                }
+            }
+        }
+    }
+
+    /// 更新连接状态提示文本
+    fn update_status_msg(&mut self) {
+        self.status_msg = match self.conn_status {
+            ConnectionStatus::Disconnected => "❌ 断开连接（自动重连中）".to_string(),
+            ConnectionStatus::Connecting => "🔄 正在连接服务器...".to_string(),
+            ConnectionStatus::Connected => format!("✅ 已连接 | 网格大小: {}x{}", self.grid_size.0, self.grid_size.1),
+        };
+    }
+
+    /// 计算单元格大小（适配窗口尺寸）
+    fn calculate_cell_size(&self, available_rect: Rect) -> f32 {
+        let max_width = available_rect.width() / self.grid_size.0 as f32;
+        let max_height = available_rect.height() / self.grid_size.1 as f32;
+        // 取较小值，确保网格完整显示；最小10像素避免过小
+        max_width.min(max_height).max(10.0)
+    }
+
+    /// 逻辑坐标转屏幕坐标（网格左上角为原点）
+    fn grid_to_screen(&self, x: u32, y: u32, available_rect: Rect) -> Vec2 {
+        Vec2::new(
+            available_rect.left() + x as f32 * self.cell_size,
+            available_rect.top() + y as f32 * self.cell_size,
+        )
+    }
+
+    /// 判断元素是否在可见视口内
+    fn is_visible(&self, pos: Vec2, available_rect: Rect) -> bool {
+        let element_rect = Rect::from_min_size(pos, Vec2::splat(self.cell_size));
+        available_rect.intersects(element_rect)
+    }
+
+    /// 绘制网格（缓存优化：仅网格大小变化时重绘）
+    fn paint_grid(&mut self, painter: &Painter, available_rect: Rect) {
+        if self.grid_painted {
+            return;
+        }
+
+        let (grid_w, grid_h) = self.grid_size;
+        let stroke = Stroke::new(1.0, Color32::from_gray(200));
+
+        // 绘制垂直线
+        for x in 0..=grid_w {
+            let x_pos = available_rect.left() + x as f32 * self.cell_size;
+            painter.line_segment(
+                [
+                    Vec2::new(x_pos, available_rect.top()),
+                    Vec2::new(x_pos, available_rect.bottom()),
+                ],
+                stroke,
+            );
+        }
+
+        // 绘制水平线
+        for y in 0..=grid_h {
+            let y_pos = available_rect.top() + y as f32 * self.cell_size;
+            painter.line_segment(
+                [
+                    Vec2::new(available_rect.left(), y_pos),
+                    Vec2::new(available_rect.right(), y_pos),
+                ],
+                stroke,
+            );
+        }
+
+        self.grid_painted = true;
+    }
+
+    /// 部分重绘：清除历史位置，绘制新位置
+    fn paint_robots(&mut self, painter: &Painter, available_rect: Rect) {
+        // 1. 清除历史位置（用背景色覆盖）
+        for (_, robot) in &self.prev_robots {
+            let pos = self.grid_to_screen(robot.x, robot.y, available_rect);
+            if self.is_visible(pos, available_rect) {
+                painter.rect_filled(
+                    Rect::from_min_size(pos, Vec2::splat(self.cell_size)),
+                    0.0,
+                    Color32::WHITE,  // 背景色（与网格背景一致）
+                );
+            }
+        }
+
+        // 2. 绘制新位置
+        for (_, robot) in &self.robots {
+            let pos = self.grid_to_screen(robot.x, robot.y, available_rect);
+            if !self.is_visible(pos, available_rect) {
+                continue;  // 视口裁剪：仅绘制可见机器人
+            }
+
+            // 根据状态设置颜色
+            let color = match robot.status {
+                RobotStatus::Idle => Color32::from_rgb(255, 159, 64),    // 橙色（空闲）
+                RobotStatus::Moving => Color32::from_rgb(72, 187, 120), // 绿色（移动中）
+                RobotStatus::Loading => Color32::from_rgb(59, 130, 246),// 蓝色（装载）
+                RobotStatus::Unloading => Color32::from_rgb(168, 85, 247),// 紫色（卸载）
+            };
+
+            // 绘制机器人（圆形）
+            let center = pos + Vec2::splat(self.cell_size / 2.0);
+            painter.circle(
+                center,
+                self.cell_size / 2.2,  // 略小于单元格
+                color,
+                Stroke::new(1.0, Color32::BLACK),
+            );
+
+            // 绘制机器人ID（居中）
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                robot.id.to_string(),
+                TextStyle::Small,
+                Color32::BLACK,
+            );
+
+            // 工具提示（鼠标悬浮显示详情）
+            let robot_rect = Rect::from_min_size(pos, Vec2::splat(self.cell_size));
+            painter.add(egui::Shape::hover_area(
+                robot_rect,
+                format!(
+                    "机器人ID: {}\n位置: ({}, {})\n状态: {:?}",
+                    robot.id, robot.x, robot.y, robot.status
+                ),
+            ));
+        }
+
+        // 3. 更新历史状态为当前状态
+        self.prev_robots = self.robots.clone();
+    }
+
+    /// 部分重绘：包裹（逻辑与机器人一致）
+    fn paint_packages(&mut self, painter: &Painter, available_rect: Rect) {
+        // 1. 清除历史位置
+        for (_, pkg) in &self.prev_packages {
+            let pos = self.grid_to_screen(pkg.x, pkg.y, available_rect);
+            if self.is_visible(pos, available_rect) {
+                painter.rect_filled(
+                    Rect::from_min_size(pos, Vec2::splat(self.cell_size)),
+                    0.0,
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        // 2. 绘制新位置
+        for (_, pkg) in &self.packages {
+            let pos = self.grid_to_screen(pkg.x, pkg.y, available_rect);
+            if !self.is_visible(pos, available_rect) {
+                continue;  // 视口裁剪
+            }
+
+            // 根据配送状态设置颜色
+            let color = if pkg.is_delivered {
+                Color32::from_rgb(160, 160, 160)  // 灰色（已配送）
+            } else {
+                Color32::from_rgb(239, 68, 68)    // 红色（未配送）
+            };
+
+            // 绘制包裹（正方形）
+            painter.rect_filled(
+                Rect::from_min_size(pos + Vec2::splat(2.0), Vec2::splat(self.cell_size - 4.0)),
+                4.0,  // 圆角
+                color,
+            );
+
+            // 绘制包裹ID
+            let center = pos + Vec2::splat(self.cell_size / 2.0);
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                pkg.id.to_string(),
+                TextStyle::Small,
+                Color32::WHITE,
+            );
+
+            // 工具提示
+            let pkg_rect = Rect::from_min_size(pos, Vec2::splat(self.cell_size));
+            painter.add(egui::Shape::hover_area(
+                pkg_rect,
+                format!(
+                    "包裹ID: {}\n位置: ({}, {})\n状态: {}",
+                    pkg.id, pkg.x, pkg.y,
+                    if pkg.is_delivered { "已配送" } else { "未配送" }
+                ),
+            ));
+        }
+
+        // 3. 更新历史状态
+        self.prev_packages = self.packages.clone();
+    }
+}
+
+// 实现eframe的App trait
+impl eframe::App for RobotGuiApp {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // 异步处理WebSocket消息（非阻塞UI线程）
+        ctx.request_repaint();  // 确保UI持续更新
+        let mut app = self.clone();
+        ctx.spawn(async move {
+            app.process_messages().await;
+        });
+
+        // 顶部状态栏
+        Frame::default()
+            .fill(match self.conn_status {
+                ConnectionStatus::Connected => Color32::from_rgb(220, 255, 220),
+                ConnectionStatus::Connecting => Color32::from_rgb(255, 255, 220),
+                ConnectionStatus::Disconnected => Color32::from_rgb(255, 220, 220),
+            })
+            .stroke(Stroke::new(1.0, Color32::GRAY))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(&self.status_msg).size(14.0));
+            });
+
+        // 主绘制区域
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let available_rect = ui.available_rect_before_wrap();
+            self.cell_size = self.calculate_cell_size(available_rect);
+
+            // 获取绘图器
+            let painter = ui.painter();
+
+            // 绘制网格（缓存优化）
+            self.paint_grid(&painter, available_rect);
+
+            // 绘制包裹和机器人（部分重绘+视口裁剪）
+            self.paint_packages(&painter, available_rect);
+            self.paint_robots(&painter, available_rect);
+
+            // 禁止面板交互（仅绘制）
+            ui.set_enabled(false);
+        });
+    }
+}
+
+use robot_gui::{data::ConnectionStatus, gui::RobotGuiApp, websocket::spawn_websocket_client};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+fn main() -> Result<(), eframe::Error> {
+    // 初始化日志
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    // 创建消息通道（WebSocket -> UI）
+    let (tx, rx) = mpsc::unbounded_channel::<(data::ServerMessage, ConnectionStatus)>();
+
+    // 在独立Tokio线程中启动WebSocket客户端
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().expect("创建Tokio运行时失败");
+        rt.block_on(spawn_websocket_client(tx));
+    });
+
+    // 配置eframe应用
+    let options = eframe::NativeOptions {
+        initial_window_size: Some(egui::vec2(800.0, 600.0)),
+        vsync: true,  // 垂直同步（减少撕裂）
+        ..Default::default()
+    };
+
+    // 启动GUI应用
+    eframe::run_native(
+        "机器人调度系统 - 客户端GUI",
+        options,
+        Box::new(|_cc| Box::new(RobotGuiApp::new(rx))),
+    )
+}
